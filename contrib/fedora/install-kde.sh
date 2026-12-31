@@ -6,6 +6,11 @@
 #   sudo contrib/fedora/install-kde.sh               # install + enable
 #   sudo contrib/fedora/install-kde.sh --master-key  # also stamp the wallet
 #                                                    # token at the login screen
+#   sudo contrib/fedora/install-kde.sh --no-login-pin # new sessions (graphical
+#                                                    # login or text console)
+#                                                    # accept the password only;
+#                                                    # lock screen, sudo and
+#                                                    # polkit keep the PIN
 #   sudo contrib/fedora/install-kde.sh uninstall     # revert KDE edits + remove
 set -euo pipefail
 
@@ -24,6 +29,11 @@ MASTER_KEY_LINE="auth        optional      libpinpam_master_key.so"
 SERVICES=(kde plasmalogin sddm)
 # Login services, where the session's keyring modules capture PAM_AUTHTOK.
 LOGIN_SERVICES=(plasmalogin sddm)
+# The text console (login(1)) authenticates through this file; --no-login-pin
+# replaces its system-auth substack with the plain password-auth stack.
+CONSOLE=login
+CONSOLE_MARK="# pinpam: install-kde.sh --no-login-pin replaced:"
+CONSOLE_LINE="auth       substack     password-auth"
 
 # The greeters have a single input field and answer only the first secret
 # prompt, so the PIN or password must be collected once. pam_unix prompts and
@@ -102,27 +112,77 @@ unpatch_service() {
     echo "$file: restored password-auth"
 }
 
+# Replace the system-auth substack of the text console with the plain
+# password-auth stack (the authselect stack without pinpam), so a new session
+# asks only for the password. The original line is kept in a marker comment so
+# uninstall can restore it.
+patch_console() {
+    local file=$PAM_ETC/$CONSOLE
+    [[ -f $file ]] || return 0
+    if grep -qF "$CONSOLE_MARK" "$file"; then
+        echo "$file: --no-login-pin already applied"
+        return 0
+    fi
+    if ! grep -qE '^auth +(substack|include) +system-auth' "$file"; then
+        echo "WARNING: $file has no 'auth substack system-auth' line; add it manually" >&2
+        return 0
+    fi
+    sed -i -E "0,/^auth +(substack|include) +system-auth.*/s//$CONSOLE_MARK &\n$CONSOLE_LINE/" "$file"
+    echo "$file: auth now goes through password-auth only"
+}
+
+# Put the original system-auth line back and drop the password-auth line that
+# --no-login-pin added after it.
+unpatch_console() {
+    local file=$PAM_ETC/$CONSOLE
+    [[ -f $file ]] || return 0
+    grep -qF "$CONSOLE_MARK" "$file" || return 0
+    awk -v mark="$CONSOLE_MARK " -v line="$CONSOLE_LINE" '
+        index($0, mark) == 1 { print substr($0, length(mark) + 1); skip = 1; next }
+        skip && $0 == line { next }
+        { skip = 0; print }
+    ' "$file" > "$file.tmp" && cat "$file.tmp" > "$file" && rm -f "$file.tmp"
+    echo "$file: restored system-auth"
+}
+
 main() {
     [[ $EUID -eq 0 ]] || { echo "run as root (sudo)" >&2; exit 1; }
-    local here master_key=0 svc
+    local here master_key=0 no_login_pin=0 uninstall=0 svc
     here="$(dirname "$0")"
 
-    case ${1:-} in
-        uninstall)
-            for svc in "${SERVICES[@]}"; do unpatch_service "$svc"; done
-            if [[ -f $PAM_ETC/$DECIDE ]] && head -1 "$PAM_ETC/$DECIDE" | grep -qxF "$DECIDE_MARK"; then
-                rm -f "$PAM_ETC/$DECIDE"
-                echo "$PAM_ETC/$DECIDE: removed"
-            fi
-            "$here/install.sh" uninstall
-            exit 0
-            ;;
-        --master-key) master_key=1 ;;
-        "") ;;
-        *) echo "usage: $0 [--master-key | uninstall]" >&2; exit 1 ;;
-    esac
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            uninstall) uninstall=1 ;;
+            --master-key) master_key=1 ;;
+            --no-login-pin) no_login_pin=1 ;;
+            *) echo "usage: $0 [--master-key | --no-login-pin | uninstall]" >&2; exit 1 ;;
+        esac
+        shift
+    done
 
-    "$here/install.sh"
+    if [[ $no_login_pin == 1 && $master_key == 1 ]]; then
+        echo "--no-login-pin and --master-key cannot be combined" >&2
+        exit 1
+    fi
+
+    if [[ $uninstall == 1 ]]; then
+        for svc in "${SERVICES[@]}"; do unpatch_service "$svc"; done
+        unpatch_console
+        if [[ -f $PAM_ETC/$DECIDE ]] && head -1 "$PAM_ETC/$DECIDE" | grep -qxF "$DECIDE_MARK"; then
+            rm -f "$PAM_ETC/$DECIDE"
+            echo "$PAM_ETC/$DECIDE: removed"
+        fi
+        "$here/install.sh" uninstall
+        exit 0
+    fi
+
+    if [[ $no_login_pin == 1 ]]; then
+        PINPAM_LOGIN_PIN=0 "$here/install.sh"
+        patch_console
+    else
+        PINPAM_LOGIN_PIN=1 "$here/install.sh"
+        unpatch_console
+    fi
     echo
     if [[ $master_key == 1 && ! -f $PAM_LIB/libpinpam_master_key.so ]]; then
         echo "WARNING: $PAM_LIB/libpinpam_master_key.so not installed; skipping master-key" >&2
@@ -130,24 +190,33 @@ main() {
     fi
     write_decide
     for svc in "${SERVICES[@]}"; do
-        if [[ " ${LOGIN_SERVICES[*]} " == *" $svc "* ]]; then
-            patch_service "$svc" "$master_key"
-        else
+        if [[ " ${LOGIN_SERVICES[*]} " != *" $svc "* ]]; then
             patch_service "$svc" 0
+        elif [[ $no_login_pin == 1 ]]; then
+            unpatch_service "$svc"
+        else
+            patch_service "$svc" "$master_key"
         fi
     done
-    restorecon "$PAM_ETC"/{$DECIDE,kde,plasmalogin,sddm} 2>/dev/null || true
+    restorecon "$PAM_ETC"/{$DECIDE,$CONSOLE,kde,plasmalogin,sddm} 2>/dev/null || true
 
     echo
-    echo "KDE lock screen and login screen now accept your PIN or your password"
-    echo "in the same field."
-    if [[ $master_key == 1 ]]; then
-        echo "Master-key is on: re-key KWallet to the token from"
-        echo "'pinutil master-key get-user-token ${SUDO_USER:-<user>}' (see README.md) or it"
-        echo "will stop unlocking at login."
+    if [[ $no_login_pin == 1 ]]; then
+        echo "KDE lock screen accepts your PIN or your password; the login"
+        echo "screen and the text console accept only your password."
+        echo "KWallet unlocks at login as usual if its password matches the"
+        echo "login password."
     else
-        echo "After a PIN login KWallet will ask for its password; see the"
-        echo "Master-key section of README.md, then re-run with --master-key."
+        echo "KDE lock screen and login screen now accept your PIN or your password"
+        echo "in the same field."
+        if [[ $master_key == 1 ]]; then
+            echo "Master-key is on: re-key KWallet to the token from"
+            echo "'pinutil master-key get-user-token ${SUDO_USER:-<user>}' (see README.md) or it"
+            echo "will stop unlocking at login."
+        else
+            echo "After a PIN login KWallet will ask for its password; see the"
+            echo "Master-key section of README.md, then re-run with --master-key."
+        fi
     fi
 }
 

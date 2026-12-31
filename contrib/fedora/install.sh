@@ -73,13 +73,18 @@ chmod 644 "$POLICY_DIR/policy"
 
 restorecon -RF "$PAM_DIR/libpinpam"*.so "$PINUTIL" "$POLICY_DIR" 2>/dev/null || true
 
-# Let display managers (xdm_t) reach the TPM through pinutil.
+# Let display managers (xdm_t) reach the TPM through pinutil. With
+# PINPAM_LOGIN_PIN=0 they never use the PIN, so remove that access instead.
 if selinuxenabled 2>/dev/null; then
-    tmp=$(mktemp -d)
-    checkmodule -M -m -o "$tmp/pinpam.mod" "$REPO_ROOT/contrib/fedora/pinpam.te"
-    semodule_package -o "$tmp/pinpam.pp" -m "$tmp/pinpam.mod"
-    semodule -i "$tmp/pinpam.pp"
-    rm -rf "$tmp"
+    if [[ ${PINPAM_LOGIN_PIN:-1} == 0 ]]; then
+        if semodule -l | grep -x pinpam >/dev/null; then semodule -r pinpam; fi
+    else
+        tmp=$(mktemp -d)
+        checkmodule -M -m -o "$tmp/pinpam.mod" "$REPO_ROOT/contrib/fedora/pinpam.te"
+        semodule_package -o "$tmp/pinpam.pp" -m "$tmp/pinpam.mod"
+        semodule -i "$tmp/pinpam.pp"
+        rm -rf "$tmp"
+    fi
 fi
 
 # Only matters if polkit-agent-helper.socket is enabled: the socket-activated
