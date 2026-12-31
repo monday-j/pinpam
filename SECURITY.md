@@ -18,7 +18,9 @@ pinpam can be subject to DOS attacks by malicious users. If pinpam is configured
 
 As of v0.0.3, pinutil includes sandboxing with Landlock, preventing an attacker from having complete root access to a comprimised system.
 
-Specifically, TCP connections and binds, and filesystem writes are restricted to outside the /dev directory.
+Specifically, TCP connections and binds are blocked, and filesystem writes are only allowed under /dev. When the real user is root, writes are also allowed under /var/pinpam for the master-key recovery file (or /var, if that directory does not exist yet).
+
+pinutil also clears all `TSS2_*` environment variables at startup, so callers cannot configure the TPM library it runs with elevated privileges.
 
 # Tips
 

@@ -94,6 +94,8 @@ enum MasterKeyCommands {
 }
 
 fn main() -> PinResult<()> {
+    // Drop caller-supplied TSS2_* settings before tpm2-tss can read them.
+    sandbox::scrub_tss_env();
     rust_i18n::set_locale(locale_config::Locale::current().as_ref());
     if let Err(e) = sandbox::pinutil_sandbox() {
         eprintln!("{}: {}", t!("sandbox_fail"), e);
